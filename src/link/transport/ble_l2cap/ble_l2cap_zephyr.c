@@ -9,21 +9,13 @@
 // SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
 //
 
-// PHASE 1 SKELETON — bead future-of-work-fvz
+// Zephyr BLE L2CAP CoC transport.  Replaces the ESP-IDF + NimBLE port for
+// production use on ESP32 — NimBLE confirmed broken at 30-77s session
+// lifetime, see ble-l2cap-root-cause-2026-04-28.md.  Same 5-function API as
+// the Linux, macOS, and ESP-IDF ports.
 //
-// Zephyr BLE L2CAP CoC transport. Replaces the ESP-IDF + NimBLE port for
-// production use on ESP32 (NimBLE confirmed broken at 30-77s, see
-// ble-l2cap-root-cause-2026-04-28.md). Same 5-function API as the Linux,
-// macOS, and ESP-IDF ports.
-//
-// State-machine layout mirrors ble_l2cap_espidf.c:
-//   - L2CAP channel-ops callbacks (connected, disconnected, recv, sent,
-//     alloc_buf) post events via k_msgq / k_sem.
-//   - GAP connection callbacks signal _conn_sem on connect / disconnect.
-//   - Public API blocks on _conn_sem (open/listen) or k_msgq (read).
-//
-// Phase 1 lays down the structure with TODO blocks. Phase 2 fills in the
-// open/listen/send/read/close bodies. Phase 3 validates on hardware.
+// Bead future-of-work-fvz, Phase 2 (open/listen/send/read/close + supporting
+// state machine).  Hardware validation deferred to Phase 3.
 
 #include "zenoh-pico/link/transport/ble_l2cap.h"
 
@@ -38,6 +30,7 @@
 #include <zephyr/bluetooth/l2cap.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/net_buf.h>
+#include <zephyr/sys/util.h>
 
 #include "zenoh-pico/utils/logging.h"
 
@@ -47,17 +40,19 @@ LOG_MODULE_REGISTER(zenoh_ble_l2cap, LOG_LEVEL_INF);
 // Compile-time config
 // ---------------------------------------------------------------------------
 
-// Number of receive net_bufs in the rx pool. Each buffer holds one SDU up to
-// BLE_L2CAP_DEFAULT_MTU. Mirrors BLE_L2CAP_INITIAL_CREDITS in espidf port.
 #ifndef CONFIG_ZENOH_BLE_L2CAP_RX_POOL_COUNT
 #define CONFIG_ZENOH_BLE_L2CAP_RX_POOL_COUNT 8
 #endif
 
-// Depth of the rx message queue (decoupled from net_buf pool — queue holds
-// pointers, pool holds the actual buffers).
+#ifndef CONFIG_ZENOH_BLE_L2CAP_TX_POOL_COUNT
+#define CONFIG_ZENOH_BLE_L2CAP_TX_POOL_COUNT 4
+#endif
+
 #ifndef CONFIG_ZENOH_BLE_L2CAP_RX_QUEUE_DEPTH
 #define CONFIG_ZENOH_BLE_L2CAP_RX_QUEUE_DEPTH 8
 #endif
+
+#define _ZB_TARGET_NAME_DEFAULT "zenoh-ble"
 
 // ---------------------------------------------------------------------------
 // Static state — Zephyr requires net_buf pools and message queues to be
@@ -69,6 +64,10 @@ NET_BUF_POOL_DEFINE(_zb_rx_pool, CONFIG_ZENOH_BLE_L2CAP_RX_POOL_COUNT,
                     BT_L2CAP_BUF_SIZE(BLE_L2CAP_DEFAULT_MTU),
                     CONFIG_BT_L2CAP_USER_DATA_BUF_SIZE, NULL);
 
+NET_BUF_POOL_DEFINE(_zb_tx_pool, CONFIG_ZENOH_BLE_L2CAP_TX_POOL_COUNT,
+                    BT_L2CAP_BUF_SIZE(BLE_L2CAP_DEFAULT_MTU),
+                    CONFIG_BT_L2CAP_USER_DATA_BUF_SIZE, NULL);
+
 K_MSGQ_DEFINE(_zb_rx_msgq, sizeof(struct net_buf *),
               CONFIG_ZENOH_BLE_L2CAP_RX_QUEUE_DEPTH, sizeof(void *));
 
@@ -77,78 +76,83 @@ K_SEM_DEFINE(_zb_conn_sem, 0, 1);
 
 static struct bt_l2cap_le_chan _zb_le_chan;
 
-// Active socket pointer — used by the GAP/L2CAP callbacks (which run on
-// Zephyr's BT system workqueue) to find the current zenoh-pico socket
-// without passing user_data through every callback.  BLE L2CAP is
-// single-connection so a single global is acceptable; the espidf port uses
-// the same pattern.
+// Active socket pointer — used by GAP/L2CAP callbacks (which run on Zephyr's
+// BT system workqueue) to find the current zenoh-pico socket without passing
+// user_data through every callback.  BLE L2CAP is single-connection so a
+// single global is acceptable; the espidf port uses the same pattern.
 static _z_ble_l2cap_socket_t *_zb_active_sock = NULL;
 
-// Target name for central-mode scanning ("zenoh-ble" by convention).
-// Set by _z_open_ble_l2cap before bt_le_scan_start.
-static char _zb_target_name[32] = "zenoh-ble";
+// Target advertisement local name for central-mode scanning.
+static char _zb_target_name[32] = _ZB_TARGET_NAME_DEFAULT;
 
-// Server registration (peripheral mode).  Registered once in _z_listen and
-// kept alive — Zephyr does not expose an unregister API and a server can
-// only be registered once per PSM.
 static struct bt_l2cap_server _zb_l2cap_server;
 static bool _zb_l2cap_server_registered = false;
+
+static bool _zb_bt_enabled = false;
+static bool _zb_scan_active = false;
+static bool _zb_adv_active = false;
+static bool _zb_scan_cb_registered = false;
+
+// ---------------------------------------------------------------------------
+// Forward decls
+// ---------------------------------------------------------------------------
+
+static const struct bt_l2cap_chan_ops _zb_chan_ops;
 
 // ---------------------------------------------------------------------------
 // L2CAP channel ops callbacks
 // ---------------------------------------------------------------------------
 
-static struct net_buf *_zb_chan_alloc_buf(struct bt_l2cap_chan *chan)
-{
+static struct net_buf *_zb_chan_alloc_buf(struct bt_l2cap_chan *chan) {
+    ARG_UNUSED(chan);
     return net_buf_alloc(&_zb_rx_pool, K_FOREVER);
 }
 
-static int _zb_chan_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
-{
-    // TODO Phase 2: take a reference on buf so it survives past this callback,
-    // then enqueue the pointer into _zb_rx_msgq.  Drop the SDU and log a
-    // warning if the queue is full (cf. xQueueSend / drop in espidf port).
-    // Caller (Zephyr BT stack) frees buf if we return non-zero.
+static int _zb_chan_recv(struct bt_l2cap_chan *chan, struct net_buf *buf) {
     ARG_UNUSED(chan);
-    ARG_UNUSED(buf);
+    // Take a reference so the buffer survives past this callback; reader
+    // unrefs after copying out.
+    struct net_buf *kept = net_buf_ref(buf);
+    if (k_msgq_put(&_zb_rx_msgq, &kept, K_NO_WAIT) != 0) {
+        net_buf_unref(kept);
+        LOG_WRN("rx queue full, dropping SDU len=%u", buf->len);
+    }
     return 0;
 }
 
-static void _zb_chan_sent(struct bt_l2cap_chan *chan)
-{
-    // TODO Phase 2: signal _zb_tx_sem so backpressured _z_send_ble_l2cap can
-    // continue.  Mirrors BLE_L2CAP_EVENT_COC_TX_UNSTALLED in espidf port.
+static void _zb_chan_sent(struct bt_l2cap_chan *chan) {
     ARG_UNUSED(chan);
     k_sem_give(&_zb_tx_sem);
 }
 
-static void _zb_chan_connected(struct bt_l2cap_chan *chan)
-{
-    // TODO Phase 2: capture negotiated MTU into _zb_active_sock->_mtu via
-    // bt_l2cap_chan_get_mtu() (or read from struct bt_l2cap_le_chan).
-    // Mark _connected=true and signal _zb_conn_sem.
-    ARG_UNUSED(chan);
+static void _zb_chan_connected(struct bt_l2cap_chan *chan) {
+    struct bt_l2cap_le_chan *le = CONTAINER_OF(chan, struct bt_l2cap_le_chan, chan);
+    uint16_t our_mtu = le->rx.mtu;
+    uint16_t peer_mtu = le->tx.mtu;
+    uint16_t mtu = (peer_mtu < our_mtu) ? peer_mtu : our_mtu;
+
     if (_zb_active_sock != NULL) {
+        _zb_active_sock->_mtu = mtu;
         _zb_active_sock->_connected = true;
         _zb_active_sock->_conn_status = 0;
         _zb_active_sock->_chan = (void *)chan;
     }
+    LOG_INF("CoC connected mtu=%u (rx=%u tx=%u)", mtu, our_mtu, peer_mtu);
     k_sem_give(&_zb_conn_sem);
 }
 
-static void _zb_chan_disconnected(struct bt_l2cap_chan *chan)
-{
-    // TODO Phase 2: post a NULL sentinel to _zb_rx_msgq so blocked readers
-    // unblock and observe SIZE_MAX (cf. NULL-pointer pattern in espidf port).
+static void _zb_chan_disconnected(struct bt_l2cap_chan *chan) {
     ARG_UNUSED(chan);
     if (_zb_active_sock != NULL) {
         _zb_active_sock->_connected = false;
         _zb_active_sock->_chan = NULL;
     }
+    // Sentinel NULL pointer wakes any blocked reader (mirrors espidf port).
     struct net_buf *sentinel = NULL;
     k_msgq_put(&_zb_rx_msgq, &sentinel, K_NO_WAIT);
-    k_sem_give(&_zb_tx_sem);     // unblock any waiting send
-    k_sem_give(&_zb_conn_sem);   // unblock open/listen if still waiting
+    k_sem_give(&_zb_tx_sem);
+    k_sem_give(&_zb_conn_sem);
+    LOG_INF("CoC disconnected");
 }
 
 static const struct bt_l2cap_chan_ops _zb_chan_ops = {
@@ -165,13 +169,7 @@ static const struct bt_l2cap_chan_ops _zb_chan_ops = {
 
 static int _zb_l2cap_accept(struct bt_conn *conn,
                             struct bt_l2cap_server *server,
-                            struct bt_l2cap_chan **chan)
-{
-    // TODO Phase 2: bind _zb_le_chan to ops, set rx.mtu, return its
-    // bt_l2cap_chan pointer.  Equivalent of BLE_L2CAP_EVENT_COC_ACCEPT in
-    // espidf — but Zephyr handles credit replenishment automatically via
-    // alloc_buf, so no manual recv-ready pre-arming.
-    ARG_UNUSED(conn);
+                            struct bt_l2cap_chan **chan) {
     ARG_UNUSED(server);
     if (_zb_le_chan.chan.conn != NULL) {
         return -ENOMEM;
@@ -180,38 +178,56 @@ static int _zb_l2cap_accept(struct bt_conn *conn,
     _zb_le_chan.rx.mtu = (_zb_active_sock != NULL && _zb_active_sock->_mtu > 0)
                             ? _zb_active_sock->_mtu
                             : BLE_L2CAP_DEFAULT_MTU;
+    if (_zb_active_sock != NULL) {
+        _zb_active_sock->_conn = (void *)conn;
+    }
     *chan = &_zb_le_chan.chan;
+    LOG_INF("L2CAP accept on PSM 0x%04x", _zb_l2cap_server.psm);
     return 0;
 }
 
 // ---------------------------------------------------------------------------
-// GAP connection callbacks (central mode)
+// GAP connection callbacks
 // ---------------------------------------------------------------------------
 
-static void _zb_gap_connected(struct bt_conn *conn, uint8_t err)
-{
-    // TODO Phase 2: in central mode after bt_conn_le_create succeeds, this
-    // fires when the peer accepts the GAP connection.  Then issue
-    // bt_l2cap_chan_connect to bring up the L2CAP CoC channel.  In peripheral
-    // mode this is informational.
-    ARG_UNUSED(conn);
+static void _zb_gap_connected(struct bt_conn *conn, uint8_t err) {
     if (err) {
+        LOG_ERR("GAP connect failed: 0x%02x", err);
         if (_zb_active_sock != NULL) {
             _zb_active_sock->_conn_status = (int)err;
         }
         k_sem_give(&_zb_conn_sem);
         return;
     }
-    if (_zb_active_sock != NULL) {
-        _zb_active_sock->_conn = (void *)conn;
+
+    // Central role only: kick off L2CAP CoC connection now that GAP is up.
+    // (Peripheral role: chan_connected fires automatically via accept cb.)
+    struct bt_conn_info info;
+    if (bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_CENTRAL) {
+        if (_zb_active_sock == NULL) return;
+        if (_zb_active_sock->_conn == NULL) {
+            _zb_active_sock->_conn = (void *)conn;
+        }
+        uint16_t psm = _zb_active_sock->_psm;
+        uint16_t mtu = _zb_active_sock->_mtu ? _zb_active_sock->_mtu
+                                              : BLE_L2CAP_DEFAULT_MTU;
+
+        _zb_le_chan.chan.ops = &_zb_chan_ops;
+        _zb_le_chan.rx.mtu = mtu;
+
+        int rc = bt_l2cap_chan_connect(conn, &_zb_le_chan.chan, psm);
+        if (rc) {
+            LOG_ERR("bt_l2cap_chan_connect failed: %d", rc);
+            _zb_active_sock->_conn_status = rc;
+            k_sem_give(&_zb_conn_sem);
+        }
+        // Success path: _zb_chan_connected fires later and signals sem.
     }
 }
 
-static void _zb_gap_disconnected(struct bt_conn *conn, uint8_t reason)
-{
-    // TODO Phase 2: drop _conn ref, mark socket disconnected, signal sems.
+static void _zb_gap_disconnected(struct bt_conn *conn, uint8_t reason) {
     ARG_UNUSED(conn);
-    ARG_UNUSED(reason);
+    LOG_INF("GAP disconnected reason=0x%02x", reason);
     if (_zb_active_sock != NULL) {
         _zb_active_sock->_connected = false;
         _zb_active_sock->_conn = NULL;
@@ -228,26 +244,57 @@ BT_CONN_CB_DEFINE(_zb_gap_cb) = {
 };
 
 // ---------------------------------------------------------------------------
-// Scan callback for central-mode discovery by name
+// Scan-by-name (central mode)
 // ---------------------------------------------------------------------------
 
-static bool _zb_match_local_name(struct bt_data *data, void *user_data)
-{
-    // TODO Phase 2: parse AD elements, look for BT_DATA_NAME_COMPLETE, compare
-    // to _zb_target_name.  Set *user_data to true on match to signal caller.
-    ARG_UNUSED(data);
-    ARG_UNUSED(user_data);
-    return true;  // keep parsing
+struct _zb_scan_match_ctx {
+    bool matched;
+};
+
+static bool _zb_match_local_name(struct bt_data *data, void *user_data) {
+    struct _zb_scan_match_ctx *ctx = (struct _zb_scan_match_ctx *)user_data;
+    if (data->type != BT_DATA_NAME_COMPLETE && data->type != BT_DATA_NAME_SHORTENED) {
+        return true;  // keep parsing
+    }
+    size_t target_len = strlen(_zb_target_name);
+    if ((size_t)data->data_len == target_len &&
+        memcmp(data->data, _zb_target_name, target_len) == 0) {
+        ctx->matched = true;
+        return false;
+    }
+    return true;
 }
 
 static void _zb_scan_recv(const struct bt_le_scan_recv_info *info,
-                          struct net_buf_simple *buf)
-{
-    // TODO Phase 2: bt_data_parse(buf, _zb_match_local_name, ...) — if the
-    // advertisement's local name matches _zb_target_name, stop scanning and
-    // bt_conn_le_create() to connect.
-    ARG_UNUSED(info);
-    ARG_UNUSED(buf);
+                          struct net_buf_simple *buf) {
+    if (_zb_active_sock == NULL || _zb_active_sock->_conn != NULL) {
+        return;  // not scanning, or already connecting/connected
+    }
+
+    struct _zb_scan_match_ctx ctx = {.matched = false};
+    bt_data_parse(buf, _zb_match_local_name, &ctx);
+    if (!ctx.matched) return;
+
+    bt_le_scan_stop();
+    _zb_scan_active = false;
+
+    struct bt_conn *conn = NULL;
+    int err = bt_conn_le_create(info->addr, BT_CONN_LE_CREATE_CONN,
+                                BT_LE_CONN_PARAM_DEFAULT, &conn);
+    if (err) {
+        LOG_ERR("bt_conn_le_create failed: %d", err);
+        if (_zb_active_sock != NULL) {
+            _zb_active_sock->_conn_status = err;
+        }
+        k_sem_give(&_zb_conn_sem);
+        return;
+    }
+    // bt_conn_le_create returns a new ref; stored on socket and unrefed in close.
+    if (_zb_active_sock != NULL) {
+        _zb_active_sock->_conn = (void *)conn;
+    } else {
+        bt_conn_unref(conn);
+    }
 }
 
 static struct bt_le_scan_cb _zb_scan_cb = {
@@ -258,8 +305,7 @@ static struct bt_le_scan_cb _zb_scan_cb = {
 // Resource init / free
 // ---------------------------------------------------------------------------
 
-static z_result_t _zb_init_resources(_z_ble_l2cap_socket_t *sock)
-{
+static z_result_t _zb_init_resources(_z_ble_l2cap_socket_t *sock) {
     sock->_chan = NULL;
     sock->_conn = NULL;
     sock->_rx_queue = &_zb_rx_msgq;
@@ -274,14 +320,10 @@ static z_result_t _zb_init_resources(_z_ble_l2cap_socket_t *sock)
     return _Z_RES_OK;
 }
 
-static void _zb_free_resources(_z_ble_l2cap_socket_t *sock)
-{
-    // Drain rx queue, freeing any leaked net_bufs
+static void _zb_free_resources(_z_ble_l2cap_socket_t *sock) {
     struct net_buf *buf;
     while (k_msgq_get(&_zb_rx_msgq, &buf, K_NO_WAIT) == 0) {
-        if (buf != NULL) {
-            net_buf_unref(buf);
-        }
+        if (buf != NULL) net_buf_unref(buf);
     }
     if (sock->_remote_addr != NULL) {
         z_free(sock->_remote_addr);
@@ -290,9 +332,18 @@ static void _zb_free_resources(_z_ble_l2cap_socket_t *sock)
     sock->_chan = NULL;
     sock->_conn = NULL;
     sock->_connected = false;
-    if (_zb_active_sock == sock) {
-        _zb_active_sock = NULL;
+    if (_zb_active_sock == sock) _zb_active_sock = NULL;
+}
+
+static z_result_t _zb_ensure_bt_enabled(void) {
+    if (_zb_bt_enabled) return _Z_RES_OK;
+    int err = bt_enable(NULL);
+    if (err) {
+        LOG_ERR("bt_enable failed: %d", err);
+        return _Z_ERR_GENERIC;
     }
+    _zb_bt_enabled = true;
+    return _Z_RES_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -301,27 +352,76 @@ static void _zb_free_resources(_z_ble_l2cap_socket_t *sock)
 
 z_result_t _z_open_ble_l2cap(_z_ble_l2cap_socket_t *sock, const char *addr,
                               uint8_t addr_type, uint16_t psm, uint16_t mtu,
-                              uint32_t tout_ms)
-{
-    // TODO Phase 2:
-    //   1. bt_enable(NULL) if not already enabled
-    //   2. _zb_init_resources(sock)
-    //   3. bt_le_scan_cb_register(&_zb_scan_cb), bt_le_scan_start(...)
-    //   4. wait on _zb_conn_sem with tout_ms — scan callback issues
-    //      bt_conn_le_create() on name match, _zb_gap_connected fires
-    //   5. once GAP up, bt_l2cap_chan_connect(_zb_le_chan, conn, psm)
-    //   6. wait again for _zb_chan_connected → _connected=true, _mtu set
-    //   7. on success copy addr into sock->_remote_addr
-    //
-    // Failure paths must clean up via _zb_free_resources + bt_conn_disconnect.
-    ARG_UNUSED(sock);
-    ARG_UNUSED(addr);
+                              uint32_t tout_ms) {
     ARG_UNUSED(addr_type);
-    ARG_UNUSED(psm);
-    ARG_UNUSED(mtu);
-    ARG_UNUSED(tout_ms);
-    LOG_ERR("_z_open_ble_l2cap not yet implemented (Phase 2)");
-    return _Z_ERR_GENERIC;
+    if (sock == NULL || addr == NULL) return _Z_ERR_GENERIC;
+
+    if (_zb_ensure_bt_enabled() != _Z_RES_OK) return _Z_ERR_GENERIC;
+
+    sock->_psm = psm;
+    sock->_mtu = (mtu == 0) ? BLE_L2CAP_DEFAULT_MTU : mtu;
+
+    z_result_t ret = _zb_init_resources(sock);
+    if (ret != _Z_RES_OK) return ret;
+
+    // Address arg may be a BD address ("AA:BB:CC:DD:EE:FF") or a name
+    // ("zenoh-ble").  Zephyr's CBCentralManager-style scan-by-name flow
+    // matches the macOS port's convention; if the arg looks like a BD
+    // address (contains ':'), fall back to the default name "zenoh-ble"
+    // for the match — the BD is stored as remote_addr but unused.
+    if (strchr(addr, ':') == NULL && addr[0] != '\0') {
+        strncpy(_zb_target_name, addr, sizeof(_zb_target_name) - 1);
+        _zb_target_name[sizeof(_zb_target_name) - 1] = '\0';
+    } else {
+        strcpy(_zb_target_name, _ZB_TARGET_NAME_DEFAULT);
+    }
+
+    if (!_zb_scan_cb_registered) {
+        bt_le_scan_cb_register(&_zb_scan_cb);
+        _zb_scan_cb_registered = true;
+    }
+
+    struct bt_le_scan_param scan_param = {
+        .type     = BT_LE_SCAN_TYPE_ACTIVE,
+        .options  = BT_LE_SCAN_OPT_NONE,
+        .interval = BT_GAP_SCAN_FAST_INTERVAL,
+        .window   = BT_GAP_SCAN_FAST_WINDOW,
+    };
+    int err = bt_le_scan_start(&scan_param, NULL);
+    if (err) {
+        LOG_ERR("bt_le_scan_start failed: %d", err);
+        _zb_free_resources(sock);
+        return _Z_ERR_GENERIC;
+    }
+    _zb_scan_active = true;
+
+    // Wait for the chained scan→GAP→L2CAP CoC bring-up.  Add a generous
+    // margin on top of tout_ms to cover scan-discovery + GAP + L2CAP
+    // negotiation.
+    k_timeout_t total = K_MSEC((uint32_t)tout_ms + 5000);
+    if (k_sem_take(&_zb_conn_sem, total) != 0) {
+        LOG_ERR("connection timeout");
+        if (_zb_scan_active) bt_le_scan_stop();
+        _zb_scan_active = false;
+        _zb_free_resources(sock);
+        return _Z_ERR_GENERIC;
+    }
+    if (_zb_scan_active) {
+        bt_le_scan_stop();
+        _zb_scan_active = false;
+    }
+    if (sock->_conn_status != 0 || !sock->_connected) {
+        LOG_ERR("open failed status=%d", sock->_conn_status);
+        _zb_free_resources(sock);
+        return _Z_ERR_GENERIC;
+    }
+
+    sock->_remote_addr = z_malloc(strlen(addr) + 1);
+    if (sock->_remote_addr != NULL) strcpy(sock->_remote_addr, addr);
+
+    LOG_INF("BLE L2CAP open OK target=%s psm=%u mtu=%u",
+            _zb_target_name, sock->_psm, sock->_mtu);
+    return _Z_RES_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -329,40 +429,99 @@ z_result_t _z_open_ble_l2cap(_z_ble_l2cap_socket_t *sock, const char *addr,
 // ---------------------------------------------------------------------------
 
 z_result_t _z_listen_ble_l2cap(_z_ble_l2cap_socket_t *sock, uint16_t psm,
-                                uint16_t mtu, uint32_t tout_ms)
-{
-    // TODO Phase 2:
-    //   1. bt_enable(NULL) if not already enabled
-    //   2. _zb_init_resources(sock)
-    //   3. configure _zb_l2cap_server (psm, sec_level=BT_SECURITY_L1, accept
-    //      callback) and bt_l2cap_server_register if not already registered
-    //   4. set device name via bt_set_name("zenoh-ble")
-    //   5. start advertising: bt_le_adv_start with adv data containing
-    //      ServiceUUID 0xFFFA + scan response containing local name
-    //   6. wait on _zb_conn_sem until _zb_chan_connected fires (a central
-    //      connected and L2CAP CoC came up)
-    //
-    // Failure paths must clean up via _zb_free_resources + bt_le_adv_stop.
-    ARG_UNUSED(sock);
-    ARG_UNUSED(psm);
-    ARG_UNUSED(mtu);
-    ARG_UNUSED(tout_ms);
-    LOG_ERR("_z_listen_ble_l2cap not yet implemented (Phase 2)");
-    return _Z_ERR_GENERIC;
+                                uint16_t mtu, uint32_t tout_ms) {
+    if (sock == NULL) return _Z_ERR_GENERIC;
+    if (_zb_ensure_bt_enabled() != _Z_RES_OK) return _Z_ERR_GENERIC;
+
+    sock->_psm = psm;
+    sock->_mtu = (mtu == 0) ? BLE_L2CAP_DEFAULT_MTU : mtu;
+
+    z_result_t ret = _zb_init_resources(sock);
+    if (ret != _Z_RES_OK) return ret;
+
+    if (!_zb_l2cap_server_registered) {
+        _zb_l2cap_server.psm       = psm;
+        _zb_l2cap_server.sec_level = BT_SECURITY_L1;
+        _zb_l2cap_server.accept    = _zb_l2cap_accept;
+        int err = bt_l2cap_server_register(&_zb_l2cap_server);
+        if (err) {
+            LOG_ERR("bt_l2cap_server_register failed: %d", err);
+            _zb_free_resources(sock);
+            return _Z_ERR_GENERIC;
+        }
+        _zb_l2cap_server_registered = true;
+    }
+
+    bt_set_name(_ZB_TARGET_NAME_DEFAULT);
+
+    static const struct bt_data ad[] = {
+        BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
+        BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xFA, 0xFF),  // 0xFFFA, little-endian
+    };
+    static const struct bt_data sd[] = {
+        BT_DATA(BT_DATA_NAME_COMPLETE, _ZB_TARGET_NAME_DEFAULT,
+                sizeof(_ZB_TARGET_NAME_DEFAULT) - 1),
+    };
+
+    int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad),
+                              sd, ARRAY_SIZE(sd));
+    if (err) {
+        LOG_ERR("bt_le_adv_start failed: %d", err);
+        _zb_free_resources(sock);
+        return _Z_ERR_GENERIC;
+    }
+    _zb_adv_active = true;
+    LOG_INF("BLE L2CAP listening psm=%u mtu=%u", psm, sock->_mtu);
+
+    k_timeout_t timeout = (tout_ms == 0) ? K_FOREVER : K_MSEC(tout_ms);
+    if (k_sem_take(&_zb_conn_sem, timeout) != 0) {
+        LOG_ERR("listen timeout");
+        bt_le_adv_stop();
+        _zb_adv_active = false;
+        _zb_free_resources(sock);
+        return _Z_ERR_GENERIC;
+    }
+    if (sock->_conn_status != 0 || !sock->_connected) {
+        LOG_ERR("accept failed status=%d", sock->_conn_status);
+        if (_zb_adv_active) {
+            bt_le_adv_stop();
+            _zb_adv_active = false;
+        }
+        _zb_free_resources(sock);
+        return _Z_ERR_GENERIC;
+    }
+
+    // Single-connection model: stop advertising once a peer is connected.
+    bt_le_adv_stop();
+    _zb_adv_active = false;
+
+    LOG_INF("BLE L2CAP listen OK psm=%u mtu=%u", psm, sock->_mtu);
+    return _Z_RES_OK;
 }
 
 // ---------------------------------------------------------------------------
 // Public API: close
 // ---------------------------------------------------------------------------
 
-void _z_close_ble_l2cap(_z_ble_l2cap_socket_t *sock)
-{
-    // TODO Phase 2:
-    //   1. bt_l2cap_chan_disconnect(sock->_chan) if non-NULL
-    //   2. bt_conn_disconnect(sock->_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN)
-    //   3. bt_le_adv_stop() if peripheral mode
-    //   4. _zb_free_resources(sock)
+void _z_close_ble_l2cap(_z_ble_l2cap_socket_t *sock) {
     if (sock == NULL) return;
+
+    if (sock->_chan != NULL) {
+        bt_l2cap_chan_disconnect((struct bt_l2cap_chan *)sock->_chan);
+    }
+    if (sock->_conn != NULL) {
+        struct bt_conn *conn = (struct bt_conn *)sock->_conn;
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+        bt_conn_unref(conn);
+    }
+    if (_zb_adv_active) {
+        bt_le_adv_stop();
+        _zb_adv_active = false;
+    }
+    if (_zb_scan_active) {
+        bt_le_scan_stop();
+        _zb_scan_active = false;
+    }
     _zb_free_resources(sock);
 }
 
@@ -370,63 +529,81 @@ void _z_close_ble_l2cap(_z_ble_l2cap_socket_t *sock)
 // Public API: read (blocking via Zephyr message queue)
 // ---------------------------------------------------------------------------
 
-size_t _z_read_ble_l2cap(const _z_ble_l2cap_socket_t sock, uint8_t *ptr, size_t len)
-{
-    // TODO Phase 2:
-    //   1. k_msgq_get(_zb_rx_msgq, &buf, K_MSEC(BLE_L2CAP_RUNTIME_RCVTIMEO_MS))
-    //   2. if NULL sentinel → return SIZE_MAX (disconnected)
-    //   3. memcpy buf->data into ptr (clipped to len)
-    //   4. net_buf_unref(buf)
-    //
-    // Same short-timeout discipline as ble_l2cap_linux.c — never block longer
-    // than BLE_L2CAP_RUNTIME_RCVTIMEO_MS so the cooperative scheduler can run
-    // keep_alive_task on idle channels.
+size_t _z_read_ble_l2cap(const _z_ble_l2cap_socket_t sock, uint8_t *ptr, size_t len) {
     ARG_UNUSED(sock);
-    ARG_UNUSED(ptr);
-    ARG_UNUSED(len);
-    return SIZE_MAX;
+    struct net_buf *buf = NULL;
+    if (k_msgq_get(&_zb_rx_msgq, &buf, K_MSEC(BLE_L2CAP_RUNTIME_RCVTIMEO_MS)) != 0) {
+        return SIZE_MAX;  // timeout — keep keep_alive task scheduled
+    }
+    if (buf == NULL) {
+        return SIZE_MAX;  // sentinel = peer disconnected
+    }
+    size_t to_copy = (buf->len < len) ? buf->len : len;
+    memcpy(ptr, buf->data, to_copy);
+    net_buf_unref(buf);
+    return to_copy;
 }
 
 // ---------------------------------------------------------------------------
 // Public API: send
 // ---------------------------------------------------------------------------
 
-size_t _z_send_ble_l2cap(const _z_ble_l2cap_socket_t sock, const uint8_t *ptr, size_t len)
-{
-    // TODO Phase 2:
-    //   1. allocate tx net_buf via bt_l2cap_create_pdu_timeout (handles
-    //      BT_L2CAP_CHAN_SEND_RESERVE headroom that the standalone Zephyr
-    //      acceptor app got wrong — see firmware/zephyr-ble-acceptor/README)
-    //   2. net_buf_add_mem(tx, ptr, len)
-    //   3. bt_l2cap_chan_send((struct bt_l2cap_chan *)sock._chan, tx)
-    //   4. on -EAGAIN, k_sem_take(_zb_tx_sem, K_MSEC(5000)) and retry once
-    //   5. on other error, net_buf_unref + return SIZE_MAX
-    ARG_UNUSED(sock);
-    ARG_UNUSED(ptr);
-    ARG_UNUSED(len);
-    return SIZE_MAX;
+size_t _z_send_ble_l2cap(const _z_ble_l2cap_socket_t sock, const uint8_t *ptr, size_t len) {
+    if (!sock._connected || sock._chan == NULL) {
+        LOG_WRN("send: not connected");
+        return SIZE_MAX;
+    }
+    if (len > sock._mtu) {
+        LOG_ERR("send: len %u > mtu %u", (unsigned)len, sock._mtu);
+        return SIZE_MAX;
+    }
+
+    struct net_buf *tx = bt_l2cap_create_pdu_timeout(&_zb_tx_pool, K_MSEC(1000));
+    if (tx == NULL) {
+        LOG_ERR("send: tx pdu alloc failed");
+        return SIZE_MAX;
+    }
+    if (net_buf_tailroom(tx) < len) {
+        LOG_ERR("send: tx tailroom %u < len %u",
+                (unsigned)net_buf_tailroom(tx), (unsigned)len);
+        net_buf_unref(tx);
+        return SIZE_MAX;
+    }
+    net_buf_add_mem(tx, ptr, len);
+
+    int rc = bt_l2cap_chan_send((struct bt_l2cap_chan *)sock._chan, tx);
+    if (rc < 0) {
+        if (rc == -EAGAIN) {
+            // Backpressured — wait for sent callback and retry once.
+            if (k_sem_take((struct k_sem *)sock._tx_sem, K_MSEC(5000)) != 0) {
+                LOG_ERR("send: tx unstall timeout");
+                net_buf_unref(tx);
+                return SIZE_MAX;
+            }
+            rc = bt_l2cap_chan_send((struct bt_l2cap_chan *)sock._chan, tx);
+            if (rc < 0) {
+                LOG_ERR("send: retry failed: %d", rc);
+                net_buf_unref(tx);
+                return SIZE_MAX;
+            }
+        } else {
+            LOG_ERR("send: bt_l2cap_chan_send failed: %d", rc);
+            net_buf_unref(tx);
+            return SIZE_MAX;
+        }
+    }
+    // bt_l2cap_chan_send takes ownership on success — do NOT unref here.
+    return len;
 }
 
 // ---------------------------------------------------------------------------
 // Per-socket read for transport read task
 // ---------------------------------------------------------------------------
 
-size_t _z_ble_l2cap_read_socket(const _z_sys_net_socket_t socket, uint8_t *ptr, size_t len)
-{
-    // TODO Phase 2: Zephyr does not have eventfd.  zenoh-pico's Zephyr
-    // networking layer (tcp_zephyr.c, etc.) uses Zephyr's BSD-socket polling
-    // — this entry point is read by the unicast-link read task.  Two options:
-    //   a) on Zephyr, treat _z_read_ble_l2cap as authoritative and have this
-    //      function delegate to it (drop the eventfd indirection).
-    //   b) wire a k_poll_signal into _zb_chan_recv and have the read task
-    //      poll on that signal.
-    // Path (a) is simpler and matches the embedded-target use case where
-    // BLE is the only link active.  Verify in Phase 2 whether the unicast-
-    // link layer requires a real fd or accepts a synthetic socket struct.
+size_t _z_ble_l2cap_read_socket(const _z_sys_net_socket_t socket, uint8_t *ptr, size_t len) {
     ARG_UNUSED(socket);
-    ARG_UNUSED(ptr);
-    ARG_UNUSED(len);
-    return SIZE_MAX;
+    if (_zb_active_sock == NULL) return SIZE_MAX;
+    return _z_read_ble_l2cap(*_zb_active_sock, ptr, len);
 }
 
 #endif /* Z_FEATURE_LINK_BLE_L2CAP == 1 && defined(ZENOH_ZEPHYR) */
