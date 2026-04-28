@@ -62,9 +62,12 @@ extern "C" {
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #endif
+#ifdef ZENOH_ZEPHYR
+#include <zephyr/kernel.h>
+#endif
 
 typedef struct {
-    _z_sys_net_socket_t _sock;   // Platform socket (fd on Linux, unused on ESP32)
+    _z_sys_net_socket_t _sock;   // Platform socket (fd on Linux, unused on ESP32/Zephyr)
     char *_remote_addr;          // Remote BLE address string (heap-allocated)
     uint16_t _psm;               // Negotiated PSM
     uint16_t _mtu;               // Negotiated MTU (min of our/peer)
@@ -75,6 +78,15 @@ typedef struct {
     SemaphoreHandle_t _conn_sem; // Signaled on COC_CONNECTED/COC_ACCEPT
     volatile uint16_t _conn_handle; // GAP connection handle
     volatile int _conn_status;   // 0 = success, nonzero = error from COC_CONNECTED
+    volatile bool _connected;    // L2CAP channel is open
+#endif
+#ifdef ZENOH_ZEPHYR
+    void *_chan;                 // struct bt_l2cap_le_chan* (opaque to avoid Zephyr BT header dep)
+    void *_conn;                 // struct bt_conn* (Zephyr GAP connection ref-counted handle)
+    struct k_msgq *_rx_queue;    // Zephyr message queue: incoming struct net_buf* SDUs
+    struct k_sem *_tx_sem;       // Signaled on bt_l2cap_chan_ops.sent (or chan->status TX cleared)
+    struct k_sem *_conn_sem;     // Signaled on l2cap connected/disconnected
+    volatile int _conn_status;   // 0 = success, nonzero = error
     volatile bool _connected;    // L2CAP channel is open
 #endif
 } _z_ble_l2cap_socket_t;

@@ -10,3 +10,7 @@ if(ZP_UDP_MULTICAST_ENABLED)
   list(APPEND ZP_PLATFORM_SOURCE_FILES
        "${PROJECT_SOURCE_DIR}/src/link/transport/udp/udp_multicast_zephyr.c")
 endif()
+if(Z_FEATURE_LINK_BLE_L2CAP)
+  list(APPEND ZP_PLATFORM_SOURCE_FILES
+       "${PROJECT_SOURCE_DIR}/src/link/transport/ble_l2cap/ble_l2cap_zephyr.c")
+endif()
