@@ -61,12 +61,22 @@ LOG_MODULE_REGISTER(zenoh_ble_l2cap, LOG_LEVEL_INF);
 // ---------------------------------------------------------------------------
 
 NET_BUF_POOL_DEFINE(_zb_rx_pool, CONFIG_ZENOH_BLE_L2CAP_RX_POOL_COUNT,
-                    BT_L2CAP_BUF_SIZE(BLE_L2CAP_DEFAULT_MTU),
-                    CONFIG_BT_L2CAP_USER_DATA_BUF_SIZE, NULL);
+                    BT_L2CAP_SDU_BUF_SIZE(BLE_L2CAP_DEFAULT_MTU), 0, NULL);
 
 NET_BUF_POOL_DEFINE(_zb_tx_pool, CONFIG_ZENOH_BLE_L2CAP_TX_POOL_COUNT,
-                    BT_L2CAP_BUF_SIZE(BLE_L2CAP_DEFAULT_MTU),
-                    CONFIG_BT_L2CAP_USER_DATA_BUF_SIZE, NULL);
+                    BT_L2CAP_SDU_BUF_SIZE(BLE_L2CAP_DEFAULT_MTU), 0, NULL);
+
+// Advertising data + scan response — file-scope const arrays so the
+// BT_DATA_BYTES compound-literal initializers are accepted as constant
+// expressions (gcc rejects them inside function-scope static const arrays).
+static const struct bt_data _zb_ad[] = {
+    BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
+    BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xFA, 0xFF),  // 0xFFFA, little-endian
+};
+static const struct bt_data _zb_sd[] = {
+    BT_DATA(BT_DATA_NAME_COMPLETE, _ZB_TARGET_NAME_DEFAULT,
+            sizeof(_ZB_TARGET_NAME_DEFAULT) - 1),
+};
 
 K_MSGQ_DEFINE(_zb_rx_msgq, sizeof(struct net_buf *),
               CONFIG_ZENOH_BLE_L2CAP_RX_QUEUE_DEPTH, sizeof(void *));
@@ -454,17 +464,8 @@ z_result_t _z_listen_ble_l2cap(_z_ble_l2cap_socket_t *sock, uint16_t psm,
 
     bt_set_name(_ZB_TARGET_NAME_DEFAULT);
 
-    static const struct bt_data ad[] = {
-        BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
-        BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0xFA, 0xFF),  // 0xFFFA, little-endian
-    };
-    static const struct bt_data sd[] = {
-        BT_DATA(BT_DATA_NAME_COMPLETE, _ZB_TARGET_NAME_DEFAULT,
-                sizeof(_ZB_TARGET_NAME_DEFAULT) - 1),
-    };
-
-    int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad),
-                              sd, ARRAY_SIZE(sd));
+    int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, _zb_ad, ARRAY_SIZE(_zb_ad),
+                              _zb_sd, ARRAY_SIZE(_zb_sd));
     if (err) {
         LOG_ERR("bt_le_adv_start failed: %d", err);
         _zb_free_resources(sock);
@@ -558,11 +559,16 @@ size_t _z_send_ble_l2cap(const _z_ble_l2cap_socket_t sock, const uint8_t *ptr, s
         return SIZE_MAX;
     }
 
-    struct net_buf *tx = bt_l2cap_create_pdu_timeout(&_zb_tx_pool, K_MSEC(1000));
+    // Allocate a tx buffer and reserve the L2CAP SDU send headroom that
+    // bt_l2cap_chan_send needs for credit-based flow control framing.
+    // (Zephyr v4.2 has no bt_l2cap_create_pdu_timeout; the documented pattern
+    // is net_buf_alloc + net_buf_reserve.)
+    struct net_buf *tx = net_buf_alloc(&_zb_tx_pool, K_MSEC(1000));
     if (tx == NULL) {
         LOG_ERR("send: tx pdu alloc failed");
         return SIZE_MAX;
     }
+    net_buf_reserve(tx, BT_L2CAP_SDU_CHAN_SEND_RESERVE);
     if (net_buf_tailroom(tx) < len) {
         LOG_ERR("send: tx tailroom %u < len %u",
                 (unsigned)net_buf_tailroom(tx), (unsigned)len);
