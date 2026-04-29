@@ -26,6 +26,7 @@ configure_zenoh_feature(CONFIG_ZENOH_PICO_LINK_UDP_UNICAST)
 configure_zenoh_feature(CONFIG_ZENOH_PICO_LINK_UDP_MULTICAST)
 configure_zenoh_feature(CONFIG_ZENOH_PICO_SCOUTING)
 configure_zenoh_feature(CONFIG_ZENOH_PICO_LINK_WS)
+configure_zenoh_feature(CONFIG_ZENOH_PICO_LINK_BLE_L2CAP)
 
 
 file(GLOB_RECURSE Sources
@@ -34,6 +35,7 @@ file(GLOB_RECURSE Sources
   "../src/link/*.c"
   "../src/net/*.c"
   "../src/protocol/*.c"
+  "../src/runtime/*.c"
   "../src/session/*.c"
   "../src/transport/*.c"
   "../src/utils/*.c"

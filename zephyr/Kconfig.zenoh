@@ -65,5 +65,14 @@ config ZENOH_PICO_LINK_WS
 	help
 	  WS Link
 
+config ZENOH_PICO_LINK_BLE_L2CAP
+	bool "BLE L2CAP CoC Link"
+	depends on BT && BT_PERIPHERAL && BT_SMP && BT_L2CAP_DYNAMIC_CHANNEL
+	help
+	  BLE L2CAP Connection-Oriented Channel transport.
+	  Uses Zephyr's BT host (bt_l2cap_server_register / bt_l2cap_chan_connect)
+	  for credit-flow-control byte streams over BLE.  Targets safety-fallback
+	  control-plane traffic when WiFi is unavailable.
+
 endif
 
